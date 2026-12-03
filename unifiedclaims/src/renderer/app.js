@@ -1,4 +1,8 @@
-'use strict';
+if (!window.__unifiedClaimsAppLoaded) {
+  window.__unifiedClaimsAppLoaded = true;
+
+  (() => {
+    'use strict';
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const uc = window.uc;
@@ -547,3 +551,5 @@ $('#wipe-data').onclick = async () => {
 };
 
 refreshStats();
+})();
+}
