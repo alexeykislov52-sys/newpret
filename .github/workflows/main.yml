@@ -37,7 +37,20 @@ jobs:
 
       # Проверка проекта
       - name: Run tests
-        run: npm test
+        shell: pwsh
+        run: |
+          $tests = Get-ChildItem test -Filter "*.test.js" -File | ForEach-Object { $_.FullName }
+
+          if ($tests.Count -eq 0) {
+            Write-Error "No test files found"
+            exit 1
+          }
+
+          node --test $tests
+
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
 
       # Сборка нативного SQLite-модуля под Electron
       - name: Rebuild native modules
