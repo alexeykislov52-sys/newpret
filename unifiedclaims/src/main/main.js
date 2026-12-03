@@ -1,0 +1,313 @@
+'use strict';
+const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
+const path = require('node:path');
+const fs = require('node:fs');
+const { spawn } = require('node:child_process');
+const PizZip = require('pizzip');
+const { AppDatabase, AppError } = require('../db/appDatabase');
+const { buildPlan, analyzeWorkbook } = require('../core/importer');
+const { readTable, SUPPORTED } = require('./excelReader');
+const { renderDocx, inspectDocx, docxToHtml } = require('../core/docxFill');
+
+let db, dataDir, win;
+let importSession = null; // { id, file, sheets }
+
+// ---------- вспомогательное ----------
+function ps(script, args = []) {
+  return new Promise((resolve, reject) => {
+    const p = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, ...args], { windowsHide: true });
+    let out = '', err = '';
+    p.stdout.on('data', (d) => (out += d));
+    p.stderr.on('data', (d) => (err += d));
+    p.on('error', reject);
+    p.on('close', (code) => (code === 0 ? resolve(out.trim()) : reject(new Error(err || out || `PowerShell завершился с кодом ${code}`))));
+  });
+}
+const safeName = (s) => String(s || 'claim').replace(/[<>:"/\\|?*]/g, '_').slice(0, 100);
+
+// Обёртка IPC: ошибки возвращаются как данные, чтобы интерфейс видел текст и код
+function handle(channel, fn) {
+  ipcMain.handle(channel, async (_e, ...args) => {
+    try { return { ok: true, data: await fn(...args) }; }
+    catch (e) { return { ok: false, error: e.message, code: e.code || '', usage: e.usage || null, sent: e.sent || 0 }; }
+  });
+}
+
+async function makeBackup(label = '') {
+  try {
+    const dir = path.join(dataDir, 'backups');
+    fs.mkdirSync(dir, { recursive: true });
+    const now = new Date();
+    const day = now.toISOString().slice(0, 10);
+    const name = label ? `unifiedclaims-${day}-${label}-${now.toTimeString().slice(0, 8).replace(/:/g, '')}.sqlite` : `unifiedclaims-${day}.sqlite`;
+    const target = path.join(dir, name);
+    if (!fs.existsSync(target)) await db.backup(target);
+    const files = fs.readdirSync(dir).filter((x) => x.endsWith('.sqlite')).sort();
+    for (const f of files.slice(0, -60)) fs.unlinkSync(path.join(dir, f));
+    return target;
+  } catch (e) { console.error('Backup error', e); return ''; }
+}
+
+function readTemplateBuffer(t) {
+  if (!t || !fs.existsSync(t.file_path)) throw new Error('Файл бланка не найден. Добавьте бланк на вкладке «Бланки».');
+  return fs.readFileSync(t.file_path);
+}
+
+function pickSignatory(c) {
+  const sigs = db.getSupplierSignatories(c.supplier_id);
+  return sigs.find((x) => x.id === c.signatory_id) || sigs.find((x) => x.is_default) || sigs[0] || null;
+}
+
+function buildClaimDocx(id) {
+  const c = db.getClaim(id);
+  if (!c) throw new Error('Претензия не найдена');
+  const tpl = db.resolveTemplate(c.supplier_id);
+  if (!tpl) throw new Error('Не выбран бланк претензии. Добавьте его на вкладке «Бланки».');
+  const res = renderDocx(readTemplateBuffer(tpl), c, db.claimLines(id), pickSignatory(c), PizZip);
+  return { claim: c, template: tpl, ...res };
+}
+
+// ---------- окно ----------
+function createWindow() {
+  win = new BrowserWindow({
+    width: 1480, height: 940, minWidth: 1100, minHeight: 700, backgroundColor: '#f5f6fa', title: 'UnifiedClaims',
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true },
+  });
+  win.loadFile(path.join(__dirname, '../renderer/index.html'));
+}
+
+// ---------- сводка ----------
+handle('dashboard', () => db.dashboard());
+handle('data:folder', () => shell.openPath(dataDir));
+handle('audit:list', () => db.auditList());
+
+// ---------- поставщики ----------
+handle('suppliers:list', (q) => db.listSuppliers(q || ''));
+handle('suppliers:get', (id) => db.getSupplier(id));
+handle('suppliers:save', (v) => db.saveSupplier(v));
+handle('suppliers:usage', (id) => db.supplierUsage(id));
+handle('suppliers:delete', async (v) => { await makeBackup('before-delete'); return db.deleteSupplier(v.id, v); });
+handle('signatories:save', (v) => db.saveSignatory(v));
+handle('signatories:delete', (id) => db.deleteSignatory(id));
+
+// ---------- потребители и договоры ----------
+handle('consumers:list', (opts) => db.listConsumers(opts || {}));
+handle('consumers:save', (v) => db.saveConsumer(v));
+handle('consumers:usage', (id) => db.consumerUsage(id));
+handle('consumers:delete', async (v) => { await makeBackup('before-delete'); return db.deleteConsumers(v.ids, v); });
+handle('consumers:merge', async (v) => { await makeBackup('before-merge'); return db.mergeConsumers(v.keepId, v.dropIds); });
+handle('contracts:list', (id) => db.listContracts(id));
+handle('contracts:all', () => db.listAllContracts());
+handle('contracts:save', (v) => db.saveContract(v));
+handle('contracts:delete', async (v) => { await makeBackup('before-delete'); return db.deleteContract(v.id, v); });
+handle('contracts:lines', (id) => db.debtLines(id));
+
+// ---------- импорт: выбор файла → предпросмотр → запись ----------
+function sheetSummaries(sheets, analysis) {
+  return analysis.sheets.map((a) => {
+    const rows = sheets.find((s) => s.name === a.name).rows;
+    const start = a.headerRow + 1;
+    return {
+      name: a.name, role: a.role, rowCount: a.rowCount, dataRows: a.dataRows, headerRow: a.headerRow, headers: a.headers,
+      mapping: a.mapping, registryMapping: a.registryMapping, referenceMapping: a.referenceMapping,
+      registryHeaders: (rows[a.registryHeaderRow] || []).map((x) => String(x ?? '')),
+      referenceHeaders: (rows[a.referenceHeaderRow] || []).map((x) => String(x ?? '')),
+      sample: rows.slice(start, start + 6).map((r) => r.map((v) => (v instanceof Date ? v.toLocaleDateString('ru-RU') : String(v ?? '')))),
+    };
+  });
+}
+
+handle('import:pick', async (filePath) => {
+  let file = filePath;
+  if (!file) {
+    const picked = await dialog.showOpenDialog(win, {
+      properties: ['openFile'],
+      filters: [{ name: 'Таблицы (Excel, CSV, ODS)', extensions: SUPPORTED.map((x) => x.slice(1)) }, { name: 'Все файлы', extensions: ['*'] }],
+    });
+    if (picked.canceled || !picked.filePaths[0]) return null;
+    file = picked.filePaths[0];
+  }
+  const sheets = readTable(file);
+  const analysis = analyzeWorkbook(sheets);
+  importSession = { file, fileName: path.basename(file), sheets };
+  return { fileName: importSession.fileName, analysis: { registrySheet: analysis.registrySheet, referenceSheet: analysis.referenceSheet }, sheets: sheetSummaries(sheets, analysis), suppliers: db.listSuppliers().map((s) => ({ id: s.id, name: s.name })) };
+});
+
+function planView(plan, options) {
+  const diff = db.diffPlan(plan);
+  return {
+    stats: plan.stats, warnings: plan.warnings, unresolvedDistricts: plan.unresolvedDistricts,
+    registrySheet: plan.registrySheet, referenceSheet: plan.referenceSheet, mapping: plan.mapping, headers: plan.headers, refInfo: plan.refInfo ? { sheet: plan.refInfo.sheet, rows: plan.refInfo.rows, headers: plan.refInfo.headers, mapping: plan.refInfo.mapping } : null,
+    diff: { suppliersNew: diff.suppliersNew, suppliersExisting: diff.suppliersExisting, consumersNew: diff.consumersNew, consumersExisting: diff.consumersExisting, contractsNew: diff.contractsNew, contractsExisting: diff.contractsExisting, supplierNames: diff.supplierNames },
+    rows: diff.rows.slice(0, 400), rowsTotal: diff.rows.length, skipped: plan.skipped.slice(0, 200), skippedTotal: plan.skipped.length,
+    consumersPreview: plan.consumers.slice(0, 200).map((c) => ({ name: c.name, email: c.email })),
+  };
+}
+handle('import:plan', (options) => {
+  if (!importSession) throw new Error('Сначала выберите файл');
+  return planView(buildPlan(importSession.sheets, options || {}), options);
+});
+handle('import:commit', async (options) => {
+  if (!importSession) throw new Error('Сначала выберите файл');
+  const plan = buildPlan(importSession.sheets, options || {});
+  if (!plan.contracts.length) throw new Error('Нет данных для импорта: проверьте поставщика и столбцы.');
+  await makeBackup('before-import');
+  const r = db.applyPlan(plan, importSession.fileName);
+  importSession = null;
+  return r;
+});
+handle('import:batches', () => db.listBatches());
+handle('import:rollback', async (v) => { await makeBackup('before-rollback'); return db.rollbackBatch(v.id, v); });
+handle('data:wipe', async () => { await makeBackup('before-wipe'); db.wipeData(); return true; });
+
+// ---------- претензии ----------
+handle('claims:list', (f) => db.listClaims(f || {}));
+handle('claims:get', (id) => ({ claim: db.getClaim(id), lines: db.claimLines(id), events: db.claimEvents(id), signatories: db.getSupplierSignatories(db.getClaim(id).supplier_id) }));
+handle('claims:create', (v) => db.createClaim(v));
+handle('claims:bulk', (ids) => db.createClaimsBulk(ids));
+handle('claims:update', (v) => db.updateClaim(v));
+handle('claims:delete', (v) => db.deleteClaims(v.ids, v));
+handle('claims:set-signatory', (v) => db.setClaimSignatory(v.claim_id, v.signatory_id));
+handle('claims:signatories', (id) => db.getSupplierSignatories(id));
+
+handle('claims:generate', async (id) => {
+  const { claim, buffer, missing } = buildClaimDocx(id);
+  const dir = path.join(dataDir, 'claims', String(id));
+  fs.mkdirSync(dir, { recursive: true });
+  const base = `${safeName(claim.consumer_name)}-${id}`;
+  const docx = path.join(dir, base + '.docx');
+  fs.writeFileSync(docx, buffer);
+  let pdf = '', warning = '';
+  try { pdf = path.join(dir, base + '.pdf'); await ps(path.join(__dirname, '../../scripts/word-to-pdf.ps1'), [docx, pdf]); }
+  catch (e) { pdf = ''; warning = 'DOCX создан. PDF не создан: ' + e.message; }
+  db.setClaimFiles(id, docx, pdf);
+  return { docx, pdf, warning, missing };
+});
+
+// Предпросмотр внутри приложения: документ собирается из бланка и показывается как HTML, Word не нужен
+handle('claims:preview-html', (id) => {
+  const { claim, template, buffer, missing } = buildClaimDocx(id);
+  const xml = new PizZip(buffer).file('word/document.xml').asText();
+  db.markPreviewed(id);
+  return { html: docxToHtml(xml), template: template.name, missing, claim: db.getClaim(id) };
+});
+handle('claims:open-word', async (id) => {
+  const c = db.getClaim(id);
+  if (!c) throw new Error('Претензия не найдена');
+  let file = c.document_docx;
+  if (!file || !fs.existsSync(file)) {
+    const { claim, buffer } = buildClaimDocx(id);
+    const dir = path.join(dataDir, 'claims', String(id)); fs.mkdirSync(dir, { recursive: true });
+    file = path.join(dir, `${safeName(claim.consumer_name)}-${id}.docx`); fs.writeFileSync(file, buffer);
+    db.setClaimFiles(id, file, '');
+  }
+  const err = await shell.openPath(file);
+  if (err) throw new Error(err);
+  return true;
+});
+handle('claims:approve', (id) => db.approveClaim(id));
+handle('claims:open-file', async (file) => { const e = await shell.openPath(file); if (e) throw new Error(e); return true; });
+
+handle('claims:send', async (id) => {
+  const c = db.getClaim(id);
+  if (!c || c.status !== 'approved') throw new Error('Сначала откройте предпросмотр и подтвердите претензию');
+  const emails = String(c.consumer_email || '').split(/[;,\s]+/).filter(Boolean);
+  if (!emails.length || emails.some((e) => !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e))) throw new Error('Email потребителя отсутствует или некорректен');
+  let attach = c.document_pdf && fs.existsSync(c.document_pdf) ? c.document_pdf : c.document_docx;
+  if (!attach || !fs.existsSync(attach)) throw new Error('Сначала сформируйте документ (кнопка «Word/PDF»)');
+  const out = await ps(path.join(__dirname, '../../scripts/outlook-send.ps1'), [emails.join(';'), `Претензия ${c.claim_ref || id} — ${c.supplier_name}`, `Направляем претензию по договору ${c.contract_number || '—'}, КП ${c.kp_number || '—'}.`, attach]);
+  const entry = (out.match(/ENTRYID:(.*)/) || [])[1] || '';
+  return { sendId: db.recordSend(id, emails.join('; '), entry, 'sent'), entryId: entry };
+});
+handle('mail:sends', () => db.listSends());
+handle('mail:check', async () => ({ message: (await ps(path.join(__dirname, '../../scripts/outlook-check.ps1'))) || 'Проверка завершена. В Outlook пока нет новых отчётов.' }));
+
+// ---------- бланки ----------
+handle('templates:list', () => db.listTemplates().map((t) => ({ ...t, exists: fs.existsSync(t.file_path) })));
+handle('templates:add', async (opts = {}) => {
+  const supplier = opts.supplierId ? db.getSupplier(opts.supplierId) : null;
+  if (opts.supplierId && !supplier) throw new Error('Поставщик не найден');
+  const picked = await dialog.showOpenDialog(win, { properties: ['openFile'], filters: [{ name: 'Бланк Word', extensions: ['docx', 'doc'] }] });
+  if (picked.canceled || !picked.filePaths[0]) return null;
+  const src = picked.filePaths[0];
+  const dir = path.join(dataDir, 'templates'); fs.mkdirSync(dir, { recursive: true });
+  const base = path.basename(src, path.extname(src));
+  let target = path.join(dir, base + '.docx');
+  for (let i = 2; fs.existsSync(target); i++) target = path.join(dir, `${base} (${i}).docx`);
+  if (path.extname(src).toLowerCase() === '.doc') {
+    try { await ps(path.join(__dirname, '../../scripts/word-convert.ps1'), [src, target]); }
+    catch (e) { throw new Error('Формат .doc конвертируется через Microsoft Word, но конвертация не удалась: ' + e.message + '. Сохраните бланк в Word как .docx и добавьте его снова.'); }
+  } else fs.copyFileSync(src, target);
+  const id = db.addTemplate(supplier ? `${supplier.name} — бланк` : base, target);
+  if (supplier) dropOrphan(db.setSupplierTemplate(supplier.id, id));
+  return { id, check: inspectDocx(fs.readFileSync(target), PizZip) };
+});
+function dropOrphan(t) {
+  if (!t) return;
+  db.deleteTemplate(t.id);
+  if (t.file_path.startsWith(path.join(dataDir, 'templates')) && fs.existsSync(t.file_path)) fs.unlinkSync(t.file_path);
+}
+handle('suppliers:set-template', (v) => { dropOrphan(db.setSupplierTemplate(v.supplierId, v.templateId || null)); return true; });
+handle('templates:inspect', (id) => { const t = db.getTemplate(id); if (!t) throw new Error('Бланк не найден'); return inspectDocx(readTemplateBuffer(t), PizZip); });
+handle('templates:default', (id) => db.setDefaultTemplate(id));
+handle('templates:rename', (v) => db.renameTemplate(v.id, v.name));
+handle('templates:delete', (id) => { const t = db.getTemplate(id); db.deleteTemplate(id); if (t && t.file_path.startsWith(path.join(dataDir, 'templates')) && fs.existsSync(t.file_path)) fs.unlinkSync(t.file_path); return true; });
+handle('templates:open', async (id) => { const t = db.getTemplate(id); if (!t) throw new Error('Бланк не найден'); const e = await shell.openPath(t.file_path); if (e) throw new Error(e); return true; });
+handle('templates:folder', async () => { const dir = path.join(dataDir, 'templates'); fs.mkdirSync(dir, { recursive: true }); await shell.openPath(dir); return dir; });
+
+// ---------- выгрузка и резервные копии ----------
+handle('export:excel', async (kind) => {
+  const XLSX = require('xlsx');
+  let aoa, name;
+  if (kind === 'claims') {
+    name = 'Претензии';
+    aoa = [['№', 'Потребитель', 'Поставщик', 'Договор', 'КП', 'Адрес', 'Долг', 'Пени', 'Итого', 'Статус', 'Email']].concat(db.listClaims({}).map((c) => [c.claim_ref, c.consumer_name, c.supplier_name, c.contract_number, c.kp_number, c.premises_address, c.debt, c.penalty, c.total, c.status, c.consumer_email]));
+  } else {
+    name = 'Задолженность';
+    aoa = [['Потребитель', 'Поставщик', 'Договор', 'КП', 'Адрес', 'Долг', 'Пени', 'Email']].concat(db.listAllContracts().map((c) => [c.consumer_name, c.supplier_name, c.contract_number, c.kp_number, c.premises_address, c.debt, c.penalty, c.consumer_email]));
+  }
+  const picked = await dialog.showSaveDialog(win, { defaultPath: path.join(app.getPath('documents'), `${name}-${new Date().toISOString().slice(0, 10)}.xlsx`), filters: [{ name: 'Excel', extensions: ['xlsx'] }] });
+  if (picked.canceled || !picked.filePath) return null;
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoa), name);
+  XLSX.writeFile(wb, picked.filePath);
+  shell.showItemInFolder(picked.filePath);
+  return picked.filePath;
+});
+handle('data:restore', async () => {
+  const picked = await dialog.showOpenDialog(win, { properties: ['openFile'], defaultPath: path.join(dataDir, 'backups'), filters: [{ name: 'SQLite backup', extensions: ['sqlite', 'db'] }] });
+  if (picked.canceled) return null;
+  const target = path.join(dataDir, 'restore-preview.sqlite');
+  fs.copyFileSync(picked.filePaths[0], target);
+  return { file: target, message: 'Резервная копия скопирована для проверки. Для восстановления закройте приложение и замените основной файл базы после создания дополнительной копии.' };
+});
+handle('data:backups', () => { const dir = path.join(dataDir, 'backups'); return fs.existsSync(dir) ? fs.readdirSync(dir).filter((x) => x.endsWith('.sqlite')).sort().reverse().slice(0, 30) : []; });
+handle('data:backup-now', () => makeBackup('manual'));
+
+// ---------- запуск ----------
+function seedTemplates() {
+  const dir = path.join(dataDir, 'templates');
+  fs.mkdirSync(dir, { recursive: true });
+  if (db.listTemplates().length) return;
+  const bundled = [['Претензия-Куркино.docx', 'Бланк «Жилищник района Куркино»', true], ['Претензия-шаблон.docx', 'Универсальный бланк', false]];
+  for (const [file, name, def] of bundled) {
+    const src = path.join(__dirname, '../../assets', file);
+    if (!fs.existsSync(src)) continue;
+    const dst = path.join(dir, file);
+    if (!fs.existsSync(dst)) fs.copyFileSync(src, dst);
+    db.addTemplate(name, dst, def);
+  }
+}
+
+app.whenReady().then(() => {
+  dataDir = path.join(app.getPath('documents'), 'UnifiedClaims');
+  fs.mkdirSync(dataDir, { recursive: true });
+  db = new AppDatabase(path.join(dataDir, 'unifiedclaims.sqlite'));
+  seedTemplates();
+  makeBackup();
+  setInterval(makeBackup, 24 * 60 * 60 * 1000);
+  createWindow();
+  app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
+});
+app.on('before-quit', () => { if (db) db.close(); });
+app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
